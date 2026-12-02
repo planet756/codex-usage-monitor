@@ -76,13 +76,8 @@ func (c *BoundaryCache) resolve(ctx context.Context, s Segment) (Segment, error)
 	// applies to an obsolete byte location, never to an ordinal disagreement at
 	// an otherwise valid record boundary.
 	if s.Bytes <= size {
-		if line, e := lineEndingAt(data, s.Bytes); e == nil {
-			var record struct {
-				Ordinal *int64 `json:"ordinal"`
-			}
-			if json.Unmarshal(line, &record) == nil && record.Ordinal != nil {
-				return s, ErrHistoryBoundary
-			}
+		if ordinal, e := boundaryOrdinal(ctx, data, s.Bytes); e == nil && ordinal != nil {
+			return s, ErrHistoryBoundary
 		}
 	}
 	var n int64
@@ -114,7 +109,7 @@ func (c *BoundaryCache) resolve(ctx context.Context, s Segment) (Segment, error)
 func ordinalBoundary(ctx context.Context, f io.ReaderAt, size int64, s Segment) (int64, error) {
 	br := bufio.NewReaderSize(io.NewSectionReader(f, 0, size), 64<<10)
 	var pending []byte
-	var offset int64
+	var offset, start int64
 	expected := s.StartOrdinal
 	for expected < s.EndOrdinal {
 		if err := ctx.Err(); err != nil {
@@ -122,11 +117,12 @@ func ordinalBoundary(ctx context.Context, f io.ReaderAt, size int64, s Segment) 
 		}
 		part, err := br.ReadSlice('\n')
 		offset += int64(len(part))
-		if len(pending)+len(part) > MaxRecordBytes {
+		if offset-start > maxProjectedRecordBytes {
 			return 0, ErrHistoryBoundary
 		}
+		large := offset-start > MaxRecordBytes
 		line := part
-		if len(pending) > 0 || errors.Is(err, bufio.ErrBufferFull) {
+		if !large && (len(pending) > 0 || err == bufio.ErrBufferFull) {
 			pending = appendRecord(pending, part)
 			line = pending
 		}
@@ -139,14 +135,21 @@ func ordinalBoundary(ctx context.Context, f io.ReaderAt, size int64, s Segment) 
 			}
 			return 0, ErrLogUnreadable
 		}
-		var record struct {
-			Ordinal *int64 `json:"ordinal"`
-			Type    string `json:"type"`
+		var record recordBoundary
+		if large {
+			var projected recordEnvelope
+			projected, err = projectEnvelope(ctx, f, start, offset)
+			record = projected.recordBoundary
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+		} else {
+			err = json.Unmarshal(line, &record)
 		}
-		if json.Unmarshal(line, &record) != nil || record.Type == "" || record.Ordinal == nil || *record.Ordinal >= s.EndOrdinal {
+		if err != nil || record.Type == "" || record.Ordinal == nil || *record.Ordinal >= s.EndOrdinal {
 			return 0, ErrHistoryBoundary
 		}
-		if expected == s.StartOrdinal && (record.Type != "session_meta" || *record.Ordinal != s.StartOrdinal || sha256.Sum256(line) != s.Header) {
+		if expected == s.StartOrdinal && (large || record.Type != "session_meta" || *record.Ordinal != s.StartOrdinal || sha256.Sum256(line) != s.Header) {
 			return 0, ErrHistoryChanged
 		}
 		expected, err = advanceOrdinal(expected, *record.Ordinal)
@@ -154,6 +157,7 @@ func ordinalBoundary(ctx context.Context, f io.ReaderAt, size int64, s Segment) 
 			return 0, ErrHistoryBoundary
 		}
 		pending = pending[:0]
+		start = offset
 	}
 	return offset, ctx.Err()
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 
@@ -77,7 +78,7 @@ func (r *Reader) rebuildSeen(wanted string) (bool, error) {
 	}()
 	thread := ""
 	found := false
-	err := scanPrefix(r.lookupContext, r.lookupFile, r.lookupEnd, func(line []byte) error {
+	err := scanPrefix(r.lookupContext, r.lookupFile, r.lookupEnd, false, func(line []byte) error {
 		record, err := metrics.DecodeRecord(line)
 		if err != nil || !record.ValidCarrier() {
 			return nil
@@ -108,11 +109,11 @@ func (r *Reader) rebuildSeen(wanted string) (bool, error) {
 }
 
 // scanPrefix owns bounded scratch space and never retains message contents.
-func scanPrefix(ctx context.Context, source io.ReaderAt, end int64, visit func([]byte) error) error {
+func scanPrefix(ctx context.Context, source io.ReaderAt, end int64, compare bool, visit func([]byte) error) error {
 	br := bufio.NewReaderSize(io.NewSectionReader(source, 0, end), 64<<10)
 	var pending []byte
 	dropping := false
-	var scanned int64
+	var scanned, start int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -133,6 +134,16 @@ func scanPrefix(ctx context.Context, source io.ReaderAt, end int64, visit func([
 				}
 			}
 		}
+		if err == nil && dropping && compare {
+			record, projectErr := projectEnvelope(ctx, source, start, scanned)
+			if projectErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return ErrLogAmbiguous
+			}
+			line, _ = json.Marshal(record)
+		}
 		if line != nil {
 			if err := visit(line); err != nil {
 				return err
@@ -140,6 +151,7 @@ func scanPrefix(ctx context.Context, source io.ReaderAt, end int64, visit func([
 		}
 		if err == nil {
 			pending, dropping = pending[:0], false
+			start = scanned
 		}
 		if err == bufio.ErrBufferFull {
 			continue
@@ -147,6 +159,9 @@ func scanPrefix(ctx context.Context, source io.ReaderAt, end int64, visit func([
 		if err == io.EOF {
 			if scanned != end {
 				return io.ErrUnexpectedEOF
+			}
+			if compare && dropping {
+				return ErrLogAmbiguous
 			}
 			return ctx.Err()
 		}

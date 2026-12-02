@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"codex-usage-monitor/internal/ipc"
 	"codex-usage-monitor/internal/rollout"
 	"codex-usage-monitor/internal/status"
 )
@@ -29,6 +30,24 @@ func TestStatusShowsOnlyConnectionAndDisplayWhenHealthy(t *testing.T) {
 		}
 		if got != strings.Join(tc.want, "\n") {
 			t.Fatalf("accounting or debug fields leaked into status: %s", got)
+		}
+	}
+}
+
+func TestStatusDistinguishesIPCIssuesFromLocalHistory(t *testing.T) {
+	r := status.Report{BranchVerified: true, HasUsage: true, CountsKnown: true, HistoryComplete: true, TimingComplete: true}
+	for _, tc := range []struct {
+		issue       ipc.ConnectionIssue
+		unsupported bool
+		en, zh      string
+	}{
+		{ipc.EndpointUnavailable, false, "Desktop IPC endpoint unavailable · Reading local history", "桌面端 IPC 端点未出现 · 正在读取本地历史"},
+		{ipc.ConnectionFailed, false, "Desktop IPC connection failed · retrying · Reading local history", "桌面端 IPC 连接失败 · 正在重试 · 正在读取本地历史"},
+		{"", true, "Desktop protocol unsupported · Reading local history", "不支持此 Desktop 协议 · 正在读取本地历史"},
+	} {
+		r.IPCConnectionIssue, r.LiveUnsupported = tc.issue, tc.unsupported
+		if en, zh := Diagnostics("en", r), Diagnostics("zh-CN", r); !strings.Contains(en, tc.en) || !strings.Contains(zh, tc.zh) {
+			t.Fatalf("%s: %q / %q", tc.issue, en, zh)
 		}
 	}
 }

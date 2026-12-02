@@ -82,7 +82,8 @@ func TestNativeIdleNavigationDiscoversOwnerAndFollowsOnlyThatOwner(t *testing.T)
 			}
 		}
 	}
-	write(map[string]any{"type": "response", "method": "initialize", "resultType": "success", "result": map[string]string{"clientId": "monitor"}})
+	initialize := next("initialize")
+	write(map[string]any{"type": "response", "method": "initialize", "requestId": initialize.RequestID, "resultType": "success", "result": map[string]string{"clientId": "monitor"}})
 	next("client-status-changed")
 	const id = "00000000-0000-7000-8000-000000000001"
 	views <- viewSelection{ID: id, Host: "local", Reason: "verified"}

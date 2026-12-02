@@ -15,6 +15,14 @@ const MaxFrame = 8 << 20
 
 const MaxWireFrame = 256 << 20
 
+// ConnectionIssue describes transport failures without exposing OS error text.
+type ConnectionIssue string
+
+const (
+	EndpointUnavailable ConnectionIssue = "endpoint_unavailable"
+	ConnectionFailed    ConnectionIssue = "connection_failed"
+)
+
 // Large history snapshots retain only bounded routing/source metadata without
 // allocating their payload. Subsequent patches stay on the same connection.
 var ErrFrameSkipped = errors.New("IPC history frame exceeds in-memory budget")

@@ -49,7 +49,7 @@ func (r *Reader) Loading() bool {
 	if r.info == nil {
 		return false
 	}
-	if r.Offset < r.info.Size() {
+	if r.Offset < r.info.Size() && r.waitingSize == 0 {
 		return true
 	}
 	if len(r.proofs) == 0 {

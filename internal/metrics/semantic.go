@@ -48,6 +48,11 @@ func (r Record) SemanticHash() [32]byte {
 	text(r.Type)
 	optional(r.Ordinal)
 	text(p.Type)
+	if r.Type == "response_item" && p.Type == "custom_tool_call_output" {
+		// Tool bodies and their metadata cannot affect accounting. Use the
+		// same digest when a large record supplies only these envelope fields.
+		return sha256.Sum256(b)
+	}
 	text(p.ID)
 	text(p.TurnID)
 	text(p.ThreadID)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"codex-usage-monitor/internal/ipc"
 	"codex-usage-monitor/internal/layout"
 	"codex-usage-monitor/internal/rollout"
 )
@@ -81,6 +82,8 @@ type Report struct {
 	MissingRecords       int64              `json:"missing_records"`
 	Error                string             `json:"error,omitempty"`
 	Load                 rollout.LoadTiming `json:"load,omitzero"`
+
+	IPCConnectionIssue ipc.ConnectionIssue `json:"ipc_connection_issue,omitempty"`
 }
 
 // CaptionProbe records numeric native API results only. It helps distinguish

@@ -172,6 +172,21 @@ func (v *viewLocator) identify(el *comObject, automation *comObject, home string
 	return s.ID, s.Host, "uia_catalog_title"
 }
 
+func (v *viewLocator) documentURL(search bool) string {
+	// A modal may expose a different document. While it is visible, check
+	// only the previously known document instead of searching for a new one.
+	if v.document != nil {
+		v.document = refreshElement(v.document, v.cache)
+	}
+	if search && v.document == nil && v.root != nil && v.documentCondition != nil {
+		comCall(v.root, 7, 4, uintptr(unsafe.Pointer(v.documentCondition)), uintptr(unsafe.Pointer(v.cache)), uintptr(unsafe.Pointer(&v.document)))
+	}
+	if v.document != nil && visibleViewElement(v.document) {
+		return legacyValue(v.document)
+	}
+	return ""
+}
+
 func (v *viewLocator) locate(automation *comObject, window uintptr, home string) viewSelection {
 	result := viewSelection{Window: window, Reason: "selected_chat_unavailable"}
 	v.catalogIssue = ""
@@ -181,16 +196,8 @@ func (v *viewLocator) locate(automation *comObject, window uintptr, home string)
 		result.Reason = "uia_root_unavailable"
 		return result
 	}
-	// A native Document's legacy value may carry the actual current route.
-	if v.document != nil {
-		v.document = refreshElement(v.document, v.cache)
-	}
-	if v.document == nil && v.documentCondition != nil {
-		comCall(root, 7, 4, uintptr(unsafe.Pointer(v.documentCondition)), uintptr(unsafe.Pointer(v.cache)), uintptr(unsafe.Pointer(&v.document)))
-	}
 	pending := false
-	if v.document != nil && visibleViewElement(v.document) {
-		value := legacyValue(v.document)
+	if value := v.documentURL(true); value != "" {
 		switch ipc.DocumentPage(value) {
 		case ipc.PageOther:
 			v.page.Invalidate()
@@ -274,6 +281,42 @@ func (v *viewLocator) locate(automation *comObject, window uintptr, home string)
 	return result
 }
 
+func invalidatesChat(reason string) bool {
+	return reason == "non_chat_page" || reason == "pending_chat_identity"
+}
+
+func (v *viewLocator) probeSelection(automation *comObject, request viewRequest, home string, last viewSelection, blocked bool, popup *popupstate.Observation, refreshPopup func() popupstate.Observation) viewSelection {
+	if blocked && last.ID != "" {
+		value := v.documentURL(false)
+		reason := ""
+		switch ipc.DocumentPage(value) {
+		case ipc.PageOther:
+			reason = "non_chat_page"
+		case ipc.PageChat:
+			if id, _ := v.resolveURL(value, home); id == "" {
+				reason = "pending_chat_identity"
+			}
+		}
+		if reason == "" {
+			return last
+		}
+		v.page.Invalidate()
+		v.threadCatalog.close()
+		return viewSelection{Window: request.Window, Reason: reason, ChatPage: reason == "pending_chat_identity"}
+	}
+	if request.Selection {
+		v.page.Invalidate()
+	}
+	candidate := v.locate(automation, request.Window, home)
+	if last.ID != "" && candidate.ID == "" {
+		*popup = refreshPopup()
+		if popup.Visible && !invalidatesChat(candidate.Reason) {
+			return last
+		}
+	}
+	return candidate
+}
+
 func viewWorker(ctx context.Context, home string, requests <-chan viewRequest, publish func(viewProbe)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -320,26 +363,13 @@ func viewWorker(ctx context.Context, home string, requests <-chan viewRequest, p
 				last, checked, wasPopup = viewSelection{Window: window}, time.Time{}, false
 			}
 			blocked := o.Visible || !o.Available && wasPopup
-			// Dialog focus traps can remove the selected row from accessibility.
-			// A known chat stays subscribed while its overlay is hidden.
-			if (!blocked || last.ID == "") && (request.Selection || request.Refresh || changedWindow || wasPopup && !blocked || time.Since(checked) >= 2*time.Second) {
+			if request.Selection || request.Refresh || changedWindow || wasPopup && !blocked || time.Since(checked) >= 2*time.Second {
 				if automation == nil {
 					last = viewSelection{Window: window, Reason: "uia_unavailable"}
 				} else {
-					if request.Selection {
-						v.page.Invalidate()
-					}
-					candidate := v.locate(automation, window, home)
-					// A popup may open while selection lookup is in progress.
-					// Recheck before an empty result could clear a verified chat.
-					if last.ID != "" && candidate.ID == "" {
-						o = p.locate(automation, window, v.root)
-						if !o.Visible {
-							last = candidate
-						}
-					} else {
-						last = candidate
-					}
+					last = v.probeSelection(automation, request, home, last, blocked, &o, func() popupstate.Observation {
+						return p.locate(automation, window, v.root)
+					})
 				}
 				checked = time.Now()
 			}

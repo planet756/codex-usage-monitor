@@ -6,7 +6,8 @@ import (
 )
 
 func (a *overlay) setView(v viewSelection) {
-	if a.popup.Hidden && v.Window == a.viewResult.Window && v.ID == "" && a.viewResult.ID != "" {
+	if a.popup.Hidden && v.Window == a.viewResult.Window && v.ID == "" && a.viewResult.ID != "" &&
+		!invalidatesChat(v.Reason) {
 		return // Modal accessibility must not cancel background accounting.
 	}
 	if v == a.viewResult {

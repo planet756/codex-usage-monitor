@@ -25,6 +25,7 @@ type pairCursor struct {
 	file    *archiveFile
 	reader  *bufio.Reader
 	next    int64
+	offset  int64
 	scratch []byte
 }
 
@@ -97,6 +98,7 @@ func (p *pairCursor) rangeDigest(ctx context.Context, start, end int64) ([32]byt
 		p.file.release()
 		p.reader.Reset(io.NewSectionReader(p.file, 0, p.file.archive.Size))
 		p.next = *p.file.archive.Meta.Ordinal
+		p.offset = 0
 	}
 	h := sha256.New()
 	for p.next < end {
@@ -104,6 +106,8 @@ func (p *pairCursor) rangeDigest(ctx context.Context, start, end int64) ([32]byt
 			return [32]byte{}, err
 		}
 		line, err := p.reader.ReadSlice('\n')
+		recordStart := p.offset
+		p.offset += int64(len(line))
 		if err == bufio.ErrBufferFull {
 			p.scratch = appendRecord(p.scratch[:0], line)
 			for err == bufio.ErrBufferFull {
@@ -111,17 +115,29 @@ func (p *pairCursor) rangeDigest(ctx context.Context, start, end int64) ([32]byt
 					return [32]byte{}, err
 				}
 				line, err = p.reader.ReadSlice('\n')
-				if len(p.scratch)+len(line) > MaxRecordBytes {
+				p.offset += int64(len(line))
+				if p.offset-recordStart > maxProjectedRecordBytes {
 					return [32]byte{}, ErrLogAmbiguous
 				}
-				p.scratch = appendRecord(p.scratch, line)
+				if p.offset-recordStart <= MaxRecordBytes {
+					p.scratch = appendRecord(p.scratch, line)
+				}
 			}
 			line = p.scratch
 		}
 		if err != nil {
 			return [32]byte{}, ErrLogAmbiguous
 		}
-		if len(bytes.TrimSpace(line)) == 0 {
+		if p.offset-recordStart > MaxRecordBytes {
+			envelope, err := projectEnvelope(ctx, p.file, recordStart, p.offset)
+			if err != nil {
+				if ctx.Err() != nil {
+					return [32]byte{}, ctx.Err()
+				}
+				return [32]byte{}, ErrLogAmbiguous
+			}
+			line, _ = json.Marshal(envelope)
+		} else if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
 		r, err := semanticRecord(line)

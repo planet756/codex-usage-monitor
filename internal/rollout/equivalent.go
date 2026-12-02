@@ -160,7 +160,7 @@ func accountingDigest(ctx context.Context, r io.ReaderAt, size, end int64) ([32]
 	h := sha256.New()
 	var expected int64 = -1
 	reached := end < 0
-	err := scanPrefix(ctx, r, size, func(line []byte) error {
+	err := scanPrefix(ctx, r, size, true, func(line []byte) error {
 		if len(bytes.TrimSpace(line)) == 0 {
 			return nil
 		}
@@ -186,7 +186,13 @@ func accountingDigest(ctx context.Context, r io.ReaderAt, size, end int64) ([32]
 		}
 		// Unknown message bodies have no accounting semantics. All fields used
 		// by the aggregator, including missing/invalid usage flags, remain bound.
-		return writeSemantic(h, record)
+		if err := writeSemantic(h, record); err != nil {
+			return err
+		}
+		if end >= 0 && reached {
+			return errDigestDone
+		}
+		return nil
 	})
 	if err == errDigestDone {
 		err = nil
