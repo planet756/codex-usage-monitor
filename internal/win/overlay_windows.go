@@ -13,6 +13,7 @@ import (
 
 	"codex-usage-monitor/internal/config"
 	"codex-usage-monitor/internal/i18n"
+	"codex-usage-monitor/internal/ipc"
 	"codex-usage-monitor/internal/layout"
 	"codex-usage-monitor/internal/metrics"
 	popupstate "codex-usage-monitor/internal/popup"
@@ -579,6 +580,7 @@ func (a *overlay) statusSnapshot(reason string, e error) status.Report {
 	r.CaptionProbe = a.captionProbe
 	r.OwnerLinked = call(user32, "GetWindow", a.hwnd, 4) == a.host
 	r.IPCConnected = a.data.Connected
+	r.IPCConnectionIssue = a.data.ConnectionIssue
 	r.DataObservedAt = a.data.ObservedAt
 	r.DataMessage, r.DataLoading = a.data.Message, a.data.Loading
 	r.UsageStale = a.data.Snapshot.UsageStale
@@ -627,6 +629,7 @@ type healthKey struct {
 	TimingComplete, TimingLimited, OwnerVerified      bool
 	Reason, Error, Data                               string
 	Connected, Loading, Unsupported, Complete, Counts bool
+	ConnectionIssue                                   ipc.ConnectionIssue
 	Malformed, Oversized, MissingRecords              int64
 	RecoveredBoundaries                               int
 	UsageStale                                        bool
@@ -641,6 +644,7 @@ type healthKey struct {
 func (a *overlay) recordStatus(reason string, err error) {
 	key := healthKey{Reason: reason, Data: a.data.Message, Connected: a.data.Connected, Loading: a.data.Loading, Unsupported: a.data.Live.Unsupported, Complete: a.data.Snapshot.HistoryComplete, Counts: a.data.Snapshot.CountsComplete, Malformed: a.data.Snapshot.Malformed, Oversized: a.data.Snapshot.Oversized}
 	key.Generation = a.data.Generation
+	key.ConnectionIssue = a.data.ConnectionIssue
 	key.TimingComplete, key.TimingLimited, key.OwnerVerified = a.data.Snapshot.TimingComplete, a.data.Snapshot.TimingLimited, a.data.BranchVerified || a.data.Live.OwnerVerified
 	key.RecoveredBoundaries = a.data.RecoveredBoundaries
 	key.UsageStale = a.data.Snapshot.UsageStale

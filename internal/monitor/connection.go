@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"time"
 
 	"codex-usage-monitor/internal/ipc"
@@ -14,11 +15,19 @@ import (
 )
 
 type Route struct {
-	ID, Host  string
-	Connected bool
-	Live      live.View
-	epoch     uint64
+	ID, Host        string
+	Connected       bool
+	ConnectionIssue ipc.ConnectionIssue
+	Live            live.View
+	epoch           uint64
 }
+
+const (
+	initialIPCRetry     = 250 * time.Millisecond
+	maxIPCRetry         = 5 * time.Second
+	missingIPCRetry     = 30 * time.Second
+	ipcHandshakeTimeout = 5 * time.Second
+)
 
 func Follow(ctx context.Context, views <-chan View, out chan<- Route, dial func(context.Context) (io.ReadWriteCloser, error)) {
 	publish := func(r Route) {
@@ -27,53 +36,77 @@ func Follow(ctx context.Context, views <-chan View, out chan<- Route, dial func(
 		case <-ctx.Done():
 		}
 	}
-	delay := 250 * time.Millisecond
+	delay := initialIPCRetry
+	var lastIssue ipc.ConnectionIssue
 	var currentView View
 	for ctx.Err() == nil {
-		f, e := dial(ctx)
-		if e == nil {
-			delay = 250 * time.Millisecond
-			closed := make(chan struct{})
-			stop := context.AfterFunc(ctx, func() { defer close(closed); f.Close() })
-			var nonce [16]byte
-			_, _ = rand.Read(nonce[:])
-			e = ipc.WriteFrame(f, map[string]any{"type": "request", "requestId": hex.EncodeToString(nonce[:]), "sourceClientId": "initializing-client", "version": 0, "method": "initialize", "params": map[string]string{"clientType": "codex-usage-monitor"}})
-			if e == nil {
-				select {
-				case currentView = <-views:
-				default:
+		f, err := dial(ctx)
+		issue := ipc.ConnectionFailed
+		limit := maxIPCRetry
+		var connectedAt time.Time
+		if err == nil {
+			select {
+			case currentView = <-views:
+			default:
+			}
+			_ = FollowConnection(ctx, f, views, &currentView, func(r Route) {
+				if connectedAt.IsZero() {
+					connectedAt = time.Now()
 				}
-				publish(Route{Connected: true})
-				e = FollowConnection(ctx, f, views, &currentView, publish)
-			}
-			if !stop() {
-				<-closed
-			}
-			f.Close()
-			if errors.Is(e, context.Canceled) {
+				publish(r)
+			})
+			if ctx.Err() != nil {
 				return
 			}
+			if !connectedAt.IsZero() && time.Since(connectedAt) >= maxIPCRetry {
+				delay = initialIPCRetry
+			}
+		} else if errors.Is(err, fs.ErrNotExist) {
+			issue = ipc.EndpointUnavailable
+			limit = missingIPCRetry
 		}
-		publish(Route{})
+		if issue != lastIssue {
+			delay = initialIPCRetry
+		}
+		if issue != lastIssue || !connectedAt.IsZero() {
+			publish(Route{ConnectionIssue: issue})
+		}
+		lastIssue = issue
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(delay):
 		}
-		delay = min(delay*2, 5*time.Second)
+		delay = min(delay*2, limit)
 	}
 }
 
-// A bounded reader allows native view changes to unsubscribe an idle chat
-// immediately, without waiting for another frame on that chat's stream.
-func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan View, current *View, publish func(Route)) error {
+// FollowConnection owns the transport through initialization, following and shutdown.
+func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan View, current *View, publish func(Route)) (err error) {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
 	closed := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { defer close(closed); f.Close() })
+	readerDone := make(chan struct{})
 	defer func() {
-		if !stop() {
+		stopped := stop()
+		cancel()
+		f.Close()
+		<-readerDone
+		if !stopped {
 			<-closed
+		}
+		if ctxErr := parent.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+	}()
+
+	// One deadline covers the initial write, peer reply and acknowledgement.
+	expired := make(chan struct{})
+	timer := time.AfterFunc(ipcHandshakeTimeout, func() { f.Close(); close(expired) })
+	defer func() {
+		if timer != nil && !timer.Stop() {
+			<-expired
+			err = context.DeadlineExceeded
 		}
 	}()
 	type incoming struct {
@@ -81,9 +114,8 @@ func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan
 		err   error
 	}
 	frames := make(chan incoming, 1)
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(readerDone)
 		var reader ipc.FrameReader
 		for {
 			b, err := reader.Read(f)
@@ -97,7 +129,12 @@ func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan
 			}
 		}
 	}()
-	defer func() { cancel(); f.Close(); <-done }()
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	initialize := map[string]any{"type": "request", "requestId": hex.EncodeToString(nonce[:]), "sourceClientId": "initializing-client", "version": 0, "method": "initialize", "params": map[string]string{"clientType": "codex-usage-monitor"}}
+	if err := ipc.WriteFrame(f, initialize); err != nil {
+		return err
+	}
 	var session ipc.Session
 	session.SetView(current.ID, current.Host)
 	var stream live.Stream
@@ -117,7 +154,9 @@ func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan
 		return nil
 	}
 	emit := func() {
-		publish(Route{ID: session.Active.ID, Host: session.Active.Host, Connected: true, Live: stream.View(), epoch: current.epoch})
+		if session.Self != "" {
+			publish(Route{ID: session.Active.ID, Host: session.Active.Host, Connected: true, Live: stream.View(), epoch: current.epoch})
+		}
 	}
 	for {
 		select {
@@ -161,9 +200,17 @@ func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan
 			if frame.err != nil {
 				return frame.err
 			}
+			wasInitialized := session.Self != ""
 			out, selectionChanged := session.Handle(frame.frame)
 			if err := update(out, selectionChanged); err != nil {
 				return err
+			}
+			becameInitialized := !wasInitialized && session.Self != ""
+			if becameInitialized {
+				if !timer.Stop() {
+					return context.DeadlineExceeded
+				}
+				timer = nil
 			}
 			changed, snapshot := stream.Apply(frame.frame)
 			if snapshot {
@@ -172,7 +219,7 @@ func FollowConnection(parent context.Context, f io.ReadWriteCloser, views <-chan
 				}
 			}
 			recovery.Update(stream.NeedsResync())
-			if changed || selectionChanged {
+			if changed || selectionChanged || becameInitialized {
 				emit()
 			}
 		}

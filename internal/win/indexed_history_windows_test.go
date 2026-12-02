@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"codex-usage-monitor/internal/ipc"
 	"codex-usage-monitor/internal/monitor"
 	"codex-usage-monitor/internal/source"
 	"golang.org/x/sys/windows"
@@ -48,7 +49,16 @@ func TestNativeHistoryWithoutDesktopIPC(t *testing.T) {
 	client, server := net.Pipe()
 	defer server.Close()
 	defer client.Close()
-	go io.Copy(io.Discard, server)
+	go func() {
+		var reader ipc.FrameReader
+		f, err := reader.Read(server)
+		if err != nil || f.Method != "initialize" {
+			return
+		}
+		if err := ipc.WriteFrame(server, map[string]any{"type": "response", "method": "initialize", "requestId": f.RequestID, "resultType": "success", "result": map[string]string{"clientId": "monitor"}}); err == nil {
+			_, _ = io.Copy(io.Discard, server)
+		}
+	}()
 	var connect atomic.Bool
 	go func() {
 		defer close(done)
@@ -84,12 +94,12 @@ func TestNativeHistoryWithoutDesktopIPC(t *testing.T) {
 	}
 	views <- viewSelection{ChatPage: true, ID: resolverChat, Reason: "verified"}
 	first := waitFor(func(u dataUpdate) bool { return u.ID == resolverChat && u.Snapshot.HasUsage })
-	if first.Connected || !first.BranchVerified || first.Snapshot.Total != 120 {
+	if first.Connected || first.ConnectionIssue != ipc.EndpointUnavailable || !first.BranchVerified || first.Snapshot.Total != 120 {
 		t.Fatalf("indexed history: connected=%t verified=%t total=%d", first.Connected, first.BranchVerified, first.Snapshot.Total)
 	}
 	connect.Store(true)
 	afterConnect := waitFor(func(u dataUpdate) bool { return u.Connected })
-	if !afterConnect.Snapshot.HasUsage || afterConnect.Generation != first.Generation {
+	if afterConnect.ConnectionIssue != "" || !afterConnect.Snapshot.HasUsage || afterConnect.Generation != first.Generation {
 		t.Fatal("an idle IPC connection interrupted indexed history")
 	}
 	views <- viewSelection{ChatPage: true, ID: physicalChild, Host: "local", Reason: "verified"}

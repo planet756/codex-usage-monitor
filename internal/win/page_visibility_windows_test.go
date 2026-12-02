@@ -22,11 +22,11 @@ func TestNativeChatPageRoutesOverrideRetainedSidebarAndComposer(t *testing.T) {
 	selectionFixture.conditionRows[composer] = []*comObject{composer}
 	v := viewLocator{root: root, document: doc, selectedCondition: root, composerCondition: composer, composerCache: root}
 	defer v.close()
-	for _, route := range []string{"/local/" + resolverChat + "?hostId=local", "/plugins", "/settings/appearance", "/automations", "/", "/local/" + resolverChat + "?hostId=local"} {
+	for _, route := range []string{"/local/" + resolverChat + "?hostId=local", "/chat", "/work", "/plugins", "/settings/appearance", "/automations", "/", "/local/" + resolverChat + "?hostId=local"} {
 		selectionFixture.urls[doc] = "file:///app/index.html#" + route
 		got := v.locate(nil, 1, "")
 		switch route {
-		case "/plugins", "/settings/appearance", "/automations":
+		case "/chat", "/work", "/plugins", "/settings/appearance", "/automations":
 			if got.ChatPage || got.ID != "" || got.Reason != "non_chat_page" {
 				t.Fatal("application route inherited the old chat", got)
 			}
@@ -48,6 +48,56 @@ func TestNativeChatPageRoutesOverrideRetainedSidebarAndComposer(t *testing.T) {
 	selectionFixture.conditionRows[composer] = []*comObject{composer}
 	if got := v.locate(nil, 1, ""); !got.ChatPage || got.ID != resolverChat {
 		t.Fatal("fresh composer and selected chat did not restore visibility", got)
+	}
+}
+
+func TestNativeNavigationClearsOldChatWhilePopupIsOpen(t *testing.T) {
+	root, doc := pageFixture(t)
+	v := viewLocator{root: root, document: doc}
+	defer v.close()
+	request := viewRequest{Window: 1, Selection: true}
+	popup := popupstate.Observation{Available: true, Visible: true}
+	for _, tc := range []struct {
+		name, route, reason string
+		blocked             bool
+	}{
+		{"modal obscures page", "", "verified", true},
+		{"chat under popup", "#/chat", "non_chat_page", true},
+		{"work as popup opens", "#/work", "non_chat_page", false},
+		{"new Codex draft", "#/", "pending_chat_identity", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selectionFixture.urls[doc] = "file:///app/index.html#/local/" + resolverChat + "?hostId=local"
+			start := v.locate(nil, request.Window, "")
+			if start.ID != resolverChat {
+				t.Fatalf("initial document did not bind the chat: %+v", start)
+			}
+			a := overlay{
+				viewResult:     start,
+				viewSelections: make(chan viewSelection, 1),
+				data:           dataUpdate{ID: resolverChat, Host: "local", Snapshot: metrics.Snapshot{HasCounts: true}},
+				popup:          popupstate.State{Hidden: true},
+			}
+			selectionFixture.urls[doc] = "file:///app/index.html" + tc.route
+			observedPopup := popupstate.Observation{Available: true, Visible: tc.blocked}
+			result := v.probeSelection(nil, request, "", start, tc.blocked, &observedPopup, func() popupstate.Observation { return popup })
+			a.setView(result)
+			if a.viewResult.Reason != tc.reason {
+				t.Fatalf("selection reason = %q, want %q", a.viewResult.Reason, tc.reason)
+			}
+			if tc.reason == "verified" {
+				if a.viewResult.ID != resolverChat || !a.data.Snapshot.HasCounts || len(a.viewSelections) != 0 {
+					t.Fatal("a transient modal cleared the verified chat")
+				}
+				return
+			}
+			if a.viewResult.ID != "" || a.data.Snapshot.HasCounts || len(a.viewSelections) != 1 {
+				t.Fatalf("%s left the old chat selected under a popup", tc.reason)
+			}
+			if gone := <-a.viewSelections; gone.ID != "" || gone.Reason != tc.reason {
+				t.Fatalf("reader was not told to clear old chat: %+v", gone)
+			}
+		})
 	}
 }
 

@@ -93,14 +93,11 @@ func checkBoundary(ctx context.Context, f io.ReaderAt, size int64, s Segment) er
 		}
 		return nil
 	}
-	line, err := lineEndingAt(f, s.Bytes)
-	if err != nil {
-		return err
+	ordinal, err := boundaryOrdinal(ctx, f, s.Bytes)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	var record struct {
-		Ordinal *int64 `json:"ordinal"`
-	}
-	if json.Unmarshal(line, &record) != nil || record.Ordinal == nil || *record.Ordinal < s.StartOrdinal || *record.Ordinal == math.MaxInt64 || *record.Ordinal+1 != s.EndOrdinal {
+	if err != nil || ordinal == nil || *ordinal < s.StartOrdinal || *ordinal == math.MaxInt64 || *ordinal+1 != s.EndOrdinal {
 		return ErrHistoryBoundary
 	}
 	return ctx.Err()

@@ -34,7 +34,7 @@ type checkpoint struct {
 
 const MaxCheckpointBytes = 2 << 20
 
-const checkpointVersion = 6
+const checkpointVersion = 7
 const checkpointFormat = "cum-history-prefixes"
 
 // Bind the aggregate values and resume metadata as well as the source bytes.
@@ -268,11 +268,8 @@ func (r *Reader) restoreCheckpoint(ctx context.Context, path string, prefix bool
 		}
 	}
 	if c.OrdinalKnown && c.Offset > 0 && !c.Dropping {
-		line, err := lineEndingAt(source, c.Offset)
-		var record struct {
-			Ordinal *int64 `json:"ordinal"`
-		}
-		if err != nil || json.Unmarshal(line, &record) != nil || record.Ordinal == nil || *record.Ordinal != c.NextOrdinal-1 {
+		ordinal, err := boundaryOrdinal(ctx, source, c.Offset)
+		if err != nil || ordinal == nil || *ordinal != c.NextOrdinal-1 {
 			return false
 		}
 	}
@@ -292,6 +289,7 @@ func (r *Reader) restoreCheckpoint(ctx context.Context, path string, prefix bool
 	r.info = info
 	r.pending = nil
 	r.dropping = c.Dropping
+	r.waitingSize = 0
 	r.nextOrdinal, r.ordinalKnown, r.seen, r.failure = c.NextOrdinal, c.OrdinalKnown, c.Seen, nil
 	restored = true
 	now := time.Now()

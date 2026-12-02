@@ -27,6 +27,8 @@ type Reader struct {
 	info          os.FileInfo
 	pending       []byte
 	dropping      bool
+	waitingSize   int64 // Size observed with an unfinished oversized JSON object.
+	waitingStamp  sourceStamp
 	buffer        *bufio.Reader
 	proofs        []prefixProof
 	archive       *archiveInfo
@@ -95,7 +97,7 @@ func (r *Reader) update(ctx context.Context, budget int64) (updated bool, result
 		return false, err
 	}
 	defer func() {
-		if budget > 0 && resultErr == nil && ctx.Err() == nil && r.info != nil && r.Offset < r.info.Size() {
+		if budget > 0 && resultErr == nil && ctx.Err() == nil && r.waitingSize == 0 && r.info != nil && r.Offset < r.info.Size() {
 			r.chunkSource, r.chunkContext = f, ctx
 		} else {
 			f.Close()
@@ -119,6 +121,7 @@ func (r *Reader) update(ctx context.Context, budget int64) (updated bool, result
 			r.Offset = 0
 			r.pending = nil
 			r.dropping = false
+			r.waitingSize = 0
 			r.proofs = nil
 			r.closeSeenIndex()
 			r.seen = nil
@@ -134,6 +137,10 @@ func (r *Reader) update(ctx context.Context, budget int64) (updated bool, result
 		return changed, nil
 	}
 	parts := r.sourceParts(f, info)
+	if info.Size() == r.waitingSize && r.waitingStamp.unchanged(parts[len(parts)-1].stamp) {
+		return changed, nil
+	}
+	r.waitingSize = 0
 	if len(r.proofs) == 0 {
 		r.startProofs(parts)
 	}
@@ -179,6 +186,27 @@ func (r *Reader) update(ctx context.Context, budget int64) (updated bool, result
 			r.feedProofs(part)
 		} else {
 			if len(r.pending)+len(part) > MaxRecordBytes {
+				projected, err := r.observeOversizedResponse(ctx, f, br, part, info.Size(), e == nil)
+				if err != nil {
+					// A cancelled projection can leave the offset partway
+					// through a record. Rebuild before reusing this reader.
+					r.failure = err
+					return changed, err
+				}
+				if r.waitingSize != 0 {
+					if parts[len(parts)-1].compressed {
+						return false, r.sourceFailure(ErrArchiveInvalid)
+					}
+					r.waitingStamp = parts[len(parts)-1].stamp
+					return r.finishUpdate(ctx, parts, changed)
+				}
+				if projected {
+					changed = true
+					if budget > 0 && (r.Offset-initialOffset >= budget || time.Since(started) >= 250*time.Millisecond || r.Boundary() > 0) {
+						return r.finishUpdate(ctx, parts, changed)
+					}
+					continue
+				}
 				r.feedProofs(r.pending)
 				r.feedProofs(part)
 				r.pending = nil
@@ -259,6 +287,7 @@ func (r *Reader) Close() {
 	r.closeSeenIndex()
 	r.closed = true
 	r.pending, r.verifyBuffer = nil, nil
+	r.waitingSize, r.waitingStamp = 0, sourceStamp{}
 	r.archive = nil
 	r.buffer, r.proofs = nil, nil
 	r.lookupFile, r.lookupContext = nil, nil

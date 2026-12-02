@@ -51,7 +51,7 @@ func (c *BoundaryCache) Load(path string) bool {
 		return false
 	}
 	var b boundaryStore
-	if json.Unmarshal(raw, &b) != nil || b.Format != "cum-source-map-2" || len(b.Entries) > maxHistoryCandidates || len(b.Archives) > maxHistoryCandidates || len(b.Equivalences) > maxHistoryCandidates || b.Integrity != b.digest() {
+	if json.Unmarshal(raw, &b) != nil || b.Format != "cum-source-map-3" || len(b.Entries) > maxHistoryCandidates || len(b.Archives) > maxHistoryCandidates || len(b.Equivalences) > maxHistoryCandidates || b.Integrity != b.digest() {
 		return false
 	}
 	entries := make(map[boundaryKey]boundaryEntry, len(b.Entries))
@@ -81,7 +81,7 @@ func (c *BoundaryCache) Save(path string) error {
 	if !c.dirty {
 		return nil
 	}
-	b := boundaryStore{Format: "cum-source-map-2", Archives: c.archives, Equivalences: c.equivalences}
+	b := boundaryStore{Format: "cum-source-map-3", Archives: c.archives, Equivalences: c.equivalences}
 	for k, v := range c.entries {
 		b.Entries = append(b.Entries, boundaryRecord{k.path, k.header, k.start, k.end, k.declared, v.bytes, v.stamp})
 	}

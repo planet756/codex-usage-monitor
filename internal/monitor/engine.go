@@ -23,6 +23,7 @@ type Update struct {
 	Snapshot            metrics.Snapshot
 	Loading             bool
 	Connected           bool
+	ConnectionIssue     ipc.ConnectionIssue
 	Live                live.View
 	RecoveredBoundaries int
 	Timing              rollout.LoadTiming
@@ -424,6 +425,7 @@ func Run(ctx context.Context, home, configPath string, views <-chan View, publis
 		}
 		u.Timing.DeliveryMS = delivered
 		u.ID, u.Host, u.Connected = active, activeHost, last.Connected
+		u.ConnectionIssue = last.ConnectionIssue
 		u.Snapshot.ThreadID = active
 		if last.epoch == view.epoch && last.ID == active && (last.Host == activeHost || activeHost == "" && last.Host == "local") && last.Live.ChatID == active {
 			u.Live = last.Live

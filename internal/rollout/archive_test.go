@@ -89,6 +89,191 @@ func TestCompressedHistoryBoundaryRecoveryAndCheckpoint(t *testing.T) {
 	}
 }
 
+func TestCompressedHistoryWithOversizedImageToolOutput(t *testing.T) {
+	home := t.TempDir()
+	records := fixtureTurn("before-image", 1000, 1000, 100)
+	records = append(records, oversizedImageFixture(), testRecord{"event_msg", map[string]any{"type": "thread_settings_applied"}, 6000})
+	root := fixtureHistory(t, home, locateChat, locateChat, 0, nil, records...)
+	ref := root.ref(len(root.offsets) - 1)
+	fixtureHistory(t, home, locateChat, locateOther, *ref.Ordinal, ref, fixtureTurn("after-image", 10000, 2000, 200)...)
+	// Re-serialization shifts the saved byte offset, so archive recovery must
+	// find the exact referenced ordinal beyond the large image carrier.
+	if err := os.WriteFile(root.path, bytes.ReplaceAll(root.data, []byte("\"type\":"), []byte("\"type\" : ")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compressFixture(t, root.path, true)
+	h := resolveFixture(t, home, locateChat)
+	r := readFixture(t, h)
+	s := r.State.Snapshot()
+	if !s.HasUsage || !s.HistoryComplete || !s.CountsComplete || s.Oversized != 0 || s.Total != 10200 ||
+		s.TPS == nil || *s.TPS != 100 || s.DecodeSamples != 2 || r.RecoveredBoundaries() != 1 {
+		t.Fatalf("image tool output disrupted verified history: %+v", s)
+	}
+}
+
+func TestCheckpointRestoresAtOversizedImageInCompressedAncestor(t *testing.T) {
+	home, cache := t.TempDir(), t.TempDir()
+	root := fixtureHistory(t, home, locateChat, locateChat, 0, nil, fixtureTurn("before-image", 1000, 1000, 100)...)
+	rootCut := root.ref(len(root.offsets) - 1)
+	parent := fixtureHistory(t, home, locateChat, locateOther, *rootCut.Ordinal, rootCut, oversizedImageFixture())
+	parentCut := parent.ref(len(parent.offsets) - 1)
+	compressFixture(t, parent.path, true)
+	fixtureHistory(t, home, locateChat, locateThird, *parentCut.Ordinal, parentCut, fixtureTurn("after-image", 10000, 2000, 200)...)
+	h := resolveFixture(t, home, locateChat)
+
+	r := NewHistory(h)
+	defer r.Close()
+	cut := *rootCut.Bytes + *parentCut.Bytes
+	for r.Offset < cut {
+		if _, err := r.UpdateChunk(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Boundary() != 2 || r.Offset != cut {
+		t.Fatalf("did not reach the archived image cut: offset=%d boundary=%d", r.Offset, r.Boundary())
+	}
+	if err := r.SaveBoundary(t.Context(), cache); err != nil {
+		t.Fatal(err)
+	}
+
+	next := NewHistory(h)
+	defer next.Close()
+	if mode, ok := next.RestoreBest(t.Context(), cache); !ok || mode != "prefix" || next.Offset != cut {
+		t.Fatalf("did not restore the archived image cut: %s %t offset=%d", mode, ok, next.Offset)
+	}
+	if _, err := next.Update(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	want := readFixture(t, h).State.Snapshot()
+	if got := next.State.Snapshot(); !got.Equal(want) || got.Total != 10200 || !got.HistoryComplete {
+		t.Fatal("checkpoint restore changed accounting")
+	}
+}
+
+func oversizedImageFixture() testRecord {
+	return testRecord{"response_item", map[string]any{
+		"type": "custom_tool_call_output",
+		"id":   "image-tool-result",
+		"output": []map[string]string{
+			{"type": "input_image", "image_url": "data:image/png;base64," + strings.Repeat("A", MaxRecordBytes+1024)},
+		},
+	}, 5000}
+}
+
+func TestCompressedBoundaryAcceptsOpaqueResponsePayload(t *testing.T) {
+	home := t.TempDir()
+	root := fixtureHistory(t, home, locateChat, locateChat, 0, nil,
+		testRecord{"response_item", map[string]any{"marker": "body"}, 1},
+		testRecord{"event_msg", map[string]any{"type": "thread_settings_applied"}, 2})
+	ref := root.ref(len(root.offsets) - 1)
+	fixtureHistory(t, home, locateChat, locateOther, *ref.Ordinal, ref, fixtureTurn("child", 10000, 2000, 200)...)
+	rewritten := bytes.ReplaceAll(root.data, []byte("{\"marker\":\"body\"}"), []byte("\"opaque payload\""))
+	if err := os.WriteFile(root.path, rewritten, 0600); err != nil {
+		t.Fatal(err)
+	}
+	compressFixture(t, root.path, true)
+	r := readFixture(t, resolveFixture(t, home, locateChat))
+	if s := r.State.Snapshot(); !s.HasUsage || !s.HistoryComplete || r.RecoveredBoundaries() != 1 {
+		t.Fatalf("opaque response payload interfered with boundary recovery: %+v", s)
+	}
+}
+
+func TestRecoveryCopiesCompareOversizedImageWithoutDroppingAccounting(t *testing.T) {
+	for _, example := range []string{"identical", "smaller copy", "usage conflict"} {
+		t.Run(example, func(t *testing.T) {
+			home := t.TempDir()
+			records := append(fixtureTurn("a", 1000, 1000, 100), oversizedImageFixture(), testRecord{"event_msg", map[string]any{"type": "thread_settings_applied"}, 6000})
+			root := fixtureHistory(t, home, locateChat, locateChat, 0, nil, records...)
+			base := root.ref(len(root.offsets) - 1)
+			copy := root.data
+			switch example {
+			case "smaller copy":
+				copy = bytes.ReplaceAll(copy, []byte(strings.Repeat("A", MaxRecordBytes+1024)), []byte("AA=="))
+			case "usage conflict":
+				copy = bytes.ReplaceAll(copy, []byte("\"output_tokens\":100"), []byte("\"output_tokens\":900"))
+			}
+			plainDigest, err := accountingDigest(t.Context(), bytes.NewReader(root.data), int64(len(root.data)), *base.Ordinal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			copyDigest, err := accountingDigest(t.Context(), bytes.NewReader(copy), int64(len(copy)), *base.Ordinal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (plainDigest != copyDigest) != (example == "usage conflict") {
+				t.Fatal("full-prefix comparison disagreed with the accounting fields")
+			}
+			dir := filepath.Join(home, "sessions", "recovered")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			alternate := filepath.Join(dir, filepath.Base(root.path))
+			if err := os.WriteFile(alternate, copy, 0600); err != nil {
+				t.Fatal(err)
+			}
+			compressFixture(t, alternate, true)
+			fixtureHistory(t, home, locateChat, locateOther, *base.Ordinal, base, fixtureTurn("b", 10000, 2000, 200)...)
+			h := resolveFixture(t, home, locateChat)
+			r := NewHistory(h)
+			defer r.Close()
+			_, err = r.Update(t.Context())
+			if example == "usage conflict" {
+				if !errors.Is(err, ErrLogAmbiguous) {
+					t.Fatalf("conflicting accounting accepted: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := r.State.Snapshot(); !s.HistoryComplete || !s.HasUsage || s.Steps != 2 || s.Total != 10200 {
+				t.Fatalf("equivalent source changed accounting: %+v", s)
+			}
+		})
+	}
+}
+
+func TestOversizedImageAppendResumesWithoutMarkingHistoryIncomplete(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same reader", true: "checkpoint"}[restore], func(t *testing.T) {
+			home := t.TempDir()
+			records := append(fixtureTurn("a", 1000, 1000, 100), oversizedImageFixture())
+			records = append(records, fixtureTurn("b", 10000, 2000, 200)...)
+			root := fixtureHistory(t, home, locateChat, locateChat, 0, nil, records...)
+			cut := root.offsets[8] - 512
+			if err := os.WriteFile(root.path, root.data[:cut], 0600); err != nil {
+				t.Fatal(err)
+			}
+			h := resolveFixture(t, home, locateChat)
+			r := readFixture(t, h)
+			if !r.State.HistoryComplete || r.Offset != root.offsets[7] || r.Loading() || len(r.pending) != 0 {
+				t.Fatal("unfinished image did not stop at the last verified record")
+			}
+			if changed, err := r.Update(t.Context()); err != nil || changed || r.Loading() {
+				t.Fatalf("unchanged file restarted loading: %t %v", changed, err)
+			}
+			if restore {
+				checkpoint := filepath.Join(t.TempDir(), "image.json")
+				if err := r.SaveCheckpoint(checkpoint); err != nil {
+					t.Fatal(err)
+				}
+				r = NewHistory(h)
+				defer r.Close()
+				if !r.RestoreCheckpoint(checkpoint) {
+					t.Fatal("last verified prefix was not restored")
+				}
+			}
+			appendFile(t, root.path, string(root.data[cut:]))
+			if changed, err := r.Update(t.Context()); err != nil || !changed {
+				t.Fatalf("completed image did not resume: %t %v", changed, err)
+			}
+			if s := r.State.Snapshot(); !s.HistoryComplete || !s.CountsComplete || s.Oversized != 0 || !s.HasUsage || s.Total != 10200 {
+				t.Fatalf("completed image changed accounting: %+v", s)
+			}
+		})
+	}
+}
+
 func TestCompressedHistoryCorruptionCancellationAndSiblingRules(t *testing.T) {
 	for _, mode := range []string{"checksum", "truncated", "cancelled", "plain_sibling"} {
 		t.Run(mode, func(t *testing.T) {

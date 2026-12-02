@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"codex-usage-monitor/internal/i18n"
+	"codex-usage-monitor/internal/ipc"
 	"codex-usage-monitor/internal/status"
 )
 
@@ -19,15 +20,23 @@ func Diagnostics(language string, r status.Report) string {
 		display = "Not visible"
 	}
 	add("Display", tr(display))
-	connection := "Reconnecting"
-	if r.LiveUnsupported {
-		connection = "Desktop protocol unsupported"
-	} else if r.IPCConnected {
-		connection = "Connected"
-	} else if r.BranchVerified {
-		connection = "Reading local history"
+	connection := tr("Reconnecting")
+	switch {
+	case r.LiveUnsupported:
+		connection = tr("Desktop protocol unsupported")
+	case r.IPCConnected:
+		connection = tr("Connected")
+	case r.IPCConnectionIssue == ipc.EndpointUnavailable:
+		connection = tr("Desktop IPC endpoint unavailable")
+	case r.IPCConnectionIssue == ipc.ConnectionFailed:
+		connection = tr("Desktop IPC connection failed · retrying")
+	case r.BranchVerified:
+		connection = tr("Reading local history")
 	}
-	add("Connection", tr(connection))
+	if r.BranchVerified && (r.LiveUnsupported || r.IPCConnectionIssue != "") {
+		connection += " · " + tr("Reading local history")
+	}
+	add("Connection", connection)
 	// Connection health does not establish that the selected chat's log is ready.
 	// Surface data issues, never repeat the chat's accounting statistics.
 	data := r.DataMessage
